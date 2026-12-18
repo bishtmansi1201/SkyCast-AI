@@ -1,3 +1,4 @@
+import traceback
 import os
 import time
 from pathlib import Path
@@ -65,13 +66,21 @@ async def reverse(lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180,
 
 
 @app.get("/api/forecast")
-async def forecast(lat: float = Query(ge=-90, le=90), lon: float = Query(ge=-180, le=180),
-                   name: str = Query("Your location", max_length=100), units: Units = "metric"):
+async def forecast(
+    lat: float = Query(ge=-90, le=90),
+    lon: float = Query(ge=-180, le=180),
+    name: str = Query("Your location", max_length=100),
+    units: Units = "metric"
+):
     try:
         return await weather.get_forecast(lat, lon, name, units)
-    except httpx.HTTPError:
-        raise HTTPException(502, "Couldn't reach the weather service. Try again in a moment.")
-    
+    except httpx.HTTPError as e:
+        print(f"[FORECAST ERROR] {type(e).__name__}: {e}")
+        traceback.print_exc()
+        raise HTTPException(
+            502,
+            "Couldn't reach the weather service. Try again in a moment."
+        )
     
 @app.get("/api/air-quality")
 async def air_quality(
