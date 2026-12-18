@@ -4,7 +4,7 @@ A Python re-build of WeatherGPT:
 location-based forecast from Open-Meteo, a Groq-written summary, and a Chart.js
 visualisation. Angular + Django became FastAPI + a single HTML page.
 
-##Live demo: https://weather-gpt-peach-delta.vercel.app/
+##Live demo: https://skycast-ai-55yk.onrender.com/
 
 ## Run locally
 
