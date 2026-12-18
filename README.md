@@ -1,4 +1,4 @@
-# WeatherGPT (Python edition)
+# SkyCast-AI(Python edition)
 
 A Python re-build of WeatherGPT:
 location-based forecast from Open-Meteo, a Groq-written summary, and a Chart.js
