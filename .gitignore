@@ -3,4 +3,3 @@
 __pycache__/
 .idea
 DEPLOY.md
-app/envload.py
