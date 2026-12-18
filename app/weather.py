@@ -1,12 +1,26 @@
-"""Open-Meteo client: geocoding + forecast, normalised for the UI."""
+
+"""Open-Meteo client with caching and rate-limit fallback."""
+
 import time
+import asyncio
 import httpx
 
 GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 REVERSE_URL = "https://api.bigdatacloud.net/data/reverse-geocode-client"
+AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
-# WMO weather interpretation codes -> short labels
+# Cache settings
+CACHE_TTL = 1800          # 30 minutes
+STALE_CACHE_TTL = 21600   # 6 hours
+
+_forecast_cache = {}
+_air_cache = {}
+
+_forecast_locks = {}
+_air_locks = {}
+
+
 WMO = {
     0: "Clear sky", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
     45: "Fog", 48: "Rime fog",
@@ -17,26 +31,37 @@ WMO = {
     71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow grains",
     80: "Light showers", 81: "Showers", 82: "Violent showers",
     85: "Snow showers", 86: "Heavy snow showers",
-    95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Thunderstorm with hail",
+    95: "Thunderstorm", 96: "Thunderstorm with hail",
+    99: "Thunderstorm with hail",
 }
-
-_cache: dict = {}
-CACHE_TTL = 600  # seconds
 
 
 def label_for(code: int) -> str:
     return WMO.get(code, "Unknown")
 
 
+def get_lock(lock_dict, key):
+    if key not in lock_dict:
+        lock_dict[key] = asyncio.Lock()
+    return lock_dict[key]
+
+
 async def search_places(query: str, count: int = 5) -> list[dict]:
     async with httpx.AsyncClient(timeout=10) as client:
-        r = await client.get(GEO_URL, params={"name": query, "count": count, "language": "en"})
+        r = await client.get(
+            GEO_URL,
+            params={"name": query, "count": count, "language": "en"}
+        )
         r.raise_for_status()
+
     results = r.json().get("results", [])
+
     return [
         {
             "name": p["name"],
-            "region": ", ".join(x for x in (p.get("admin1"), p.get("country")) if x),
+            "region": ", ".join(
+                x for x in (p.get("admin1"), p.get("country")) if x
+            ),
             "lat": p["latitude"],
             "lon": p["longitude"],
         }
@@ -44,35 +69,41 @@ async def search_places(query: str, count: int = 5) -> list[dict]:
     ]
 
 
-async def get_forecast(lat: float, lon: float, name: str, units: str = "metric") -> dict:
-    key = (round(lat, 3), round(lon, 3), units)
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return {**hit[1], "location": {"name": name}}
-
+async def fetch_forecast(lat, lon, units):
     imperial = units == "imperial"
+
     params = {
         "latitude": lat,
         "longitude": lon,
-        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,"
-                   "weather_code,wind_speed_10m,wind_direction_10m,is_day",
+        "current": (
+            "temperature_2m,apparent_temperature,relative_humidity_2m,"
+            "weather_code,wind_speed_10m,wind_direction_10m,is_day"
+        ),
         "hourly": "temperature_2m,precipitation_probability",
-        "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
-                 "precipitation_probability_max,sunrise,sunset",
+        "daily": (
+            "weather_code,temperature_2m_max,temperature_2m_min,"
+            "precipitation_probability_max,sunrise,sunset"
+        ),
         "timezone": "auto",
         "forecast_days": 7,
         "temperature_unit": "fahrenheit" if imperial else "celsius",
         "wind_speed_unit": "mph" if imperial else "kmh",
     }
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get(FORECAST_URL, params=params)
-        r.raise_for_status()
-    raw = r.json()
 
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(FORECAST_URL, params=params)
+        response.raise_for_status()
+
+    raw = response.json()
     cur = raw["current"]
+
     start_hour = cur["time"][:13] + ":00"
     times = raw["hourly"]["time"]
-    start = next((i for i, t in enumerate(times) if t >= start_hour), 0)
+
+    start = next(
+        (i for i, t in enumerate(times) if t >= start_hour), 0
+    )
+
     hourly = [
         {
             "time": times[i],
@@ -83,6 +114,7 @@ async def get_forecast(lat: float, lon: float, name: str, units: str = "metric")
     ]
 
     d = raw["daily"]
+
     daily = [
         {
             "date": d["time"][i],
@@ -95,8 +127,11 @@ async def get_forecast(lat: float, lon: float, name: str, units: str = "metric")
         for i in range(len(d["time"]))
     ]
 
-    data = {
-        "units": {"temp": "°F" if imperial else "°C", "wind": "mph" if imperial else "km/h"},
+    return {
+        "units": {
+            "temp": "°F" if imperial else "°C",
+            "wind": "mph" if imperial else "km/h",
+        },
         "current": {
             "temp": cur["temperature_2m"],
             "feels": cur["apparent_temperature"],
@@ -110,75 +145,195 @@ async def get_forecast(lat: float, lon: float, name: str, units: str = "metric")
         },
         "hourly": hourly,
         "daily": daily,
-        # local sunrise/sunset for today, used by the UI to pick day / dusk / night
-        "sun": {"sunrise": d["sunrise"][0], "sunset": d["sunset"][0]},
+        "sun": {
+            "sunrise": d["sunrise"][0],
+            "sunset": d["sunset"][0],
+        },
     }
-    _cache[key] = (time.time(), data)
-    return {**data, "location": {"name": name}}
+
+
+async def get_forecast(
+    lat: float,
+    lon: float,
+    name: str,
+    units: str = "metric"
+) -> dict:
+
+    key = (round(lat, 3), round(lon, 3), units)
+    now = time.time()
+
+    cached = _forecast_cache.get(key)
+
+    # Return fresh cached data
+    if cached and now - cached["time"] < CACHE_TTL:
+        return {
+            **cached["data"],
+            "location": {"name": name},
+        }
+
+    lock = get_lock(_forecast_locks, key)
+
+    async with lock:
+        # Check again after waiting for another request
+        cached = _forecast_cache.get(key)
+        now = time.time()
+
+        if cached and now - cached["time"] < CACHE_TTL:
+            return {
+                **cached["data"],
+                "location": {"name": name},
+            }
+
+        try:
+            data = await fetch_forecast(lat, lon, units)
+
+            _forecast_cache[key] = {
+                "time": time.time(),
+                "data": data,
+            }
+
+            return {
+                **data,
+                "location": {"name": name},
+            }
+
+        except httpx.HTTPStatusError as e:
+            print(f"[FORECAST] HTTP error: {e.response.status_code}")
+
+            if cached and time.time() - cached["time"] < STALE_CACHE_TTL:
+                print("[FORECAST] Serving previously cached weather data")
+                return {
+                    **cached["data"],
+                    "location": {"name": name},
+                }
+
+            raise
+
+        except httpx.HTTPError as e:
+            print(f"[FORECAST] Connection error: {e}")
+
+            if cached and time.time() - cached["time"] < STALE_CACHE_TTL:
+                print("[FORECAST] Serving previously cached weather data")
+                return {
+                    **cached["data"],
+                    "location": {"name": name},
+                }
+
+            raise
 
 
 async def reverse_geocode(lat: float, lon: float) -> dict:
-    """Turn coordinates into a city name. Never raises: falls back to a generic label."""
+    """Get city name from coordinates."""
+
     try:
-        async with httpx.AsyncClient(timeout=4) as client:
-            r = await client.get(REVERSE_URL, params={
-                "latitude": lat, "longitude": lon, "localityLanguage": "en"})
-            r.raise_for_status()
-        j = r.json()
-        state = j.get("principalSubdivision") or ""
-        name = j.get("city") or j.get("locality") or state
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(
+                REVERSE_URL,
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "localityLanguage": "en",
+                },
+            )
+            response.raise_for_status()
+
+        data = response.json()
+        state = data.get("principalSubdivision") or ""
+        name = data.get("city") or data.get("locality") or state
+
         if name:
-            region = ", ".join(x for x in (state if state != name else "", j.get("countryName")) if x)
+            region = ", ".join(
+                x for x in (
+                    state if state != name else "",
+                    data.get("countryName"),
+                ) if x
+            )
             return {"name": name, "region": region}
+
     except Exception as e:
         print(f"[reverse] failed: {e}")
+
     return {"name": "Your location", "region": ""}
 
 
 async def get_air_quality(lat: float, lon: float) -> dict:
-    """Fetch current air quality information from Open-Meteo."""
+    """Get AQI with caching and stale-data fallback."""
 
-    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
+    key = (round(lat, 3), round(lon, 3))
+    now = time.time()
 
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "current": "us_aqi,european_aqi,pm2_5,pm10",
-        "timezone": "auto",
-    }
+    cached = _air_cache.get(key)
 
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(url, params=params)
-        response.raise_for_status()
+    if cached and now - cached["time"] < CACHE_TTL:
+        return cached["data"]
 
-    data = response.json()
-    current = data.get("current", {})
-    aqi = current.get("us_aqi")
+    lock = get_lock(_air_locks, key)
 
-    if aqi is None:
-        return {
-            "available": False,
-            "message": "Air quality data is unavailable."
-        }
+    async with lock:
+        cached = _air_cache.get(key)
+        now = time.time()
 
-    if aqi <= 50:
-        status = "Good"
-    elif aqi <= 100:
-        status = "Moderate"
-    elif aqi <= 150:
-        status = "Unhealthy for Sensitive Groups"
-    elif aqi <= 200:
-        status = "Unhealthy"
-    elif aqi <= 300:
-        status = "Very Unhealthy"
-    else:
-        status = "Hazardous"
+        if cached and now - cached["time"] < CACHE_TTL:
+            return cached["data"]
 
-    return {
-        "available": True,
-        "us_aqi": aqi,
-        "european_aqi": current.get("european_aqi"),
-        "pm2_5": current.get("pm2_5"),
-        "pm10": current.get("pm10"),
-        "status": status,
-    }
+        try:
+            params = {
+                "latitude": lat,
+                "longitude": lon,
+                "current": "us_aqi,european_aqi,pm2_5,pm10",
+                "timezone": "auto",
+            }
+
+            async with httpx.AsyncClient(timeout=15) as client:
+                response = await client.get(AIR_URL, params=params)
+                response.raise_for_status()
+
+            current = response.json().get("current", {})
+            aqi = current.get("us_aqi")
+
+            if aqi is None:
+                return {
+                    "available": False,
+                    "message": "Air quality data is unavailable.",
+                }
+
+            if aqi <= 50:
+                status = "Good"
+            elif aqi <= 100:
+                status = "Moderate"
+            elif aqi <= 150:
+                status = "Unhealthy for Sensitive Groups"
+            elif aqi <= 200:
+                status = "Unhealthy"
+            elif aqi <= 300:
+                status = "Very Unhealthy"
+            else:
+                status = "Hazardous"
+
+            data = {
+                "available": True,
+                "us_aqi": aqi,
+                "european_aqi": current.get("european_aqi"),
+                "pm2_5": current.get("pm2_5"),
+                "pm10": current.get("pm10"),
+                "status": status,
+            }
+
+            _air_cache[key] = {
+                "time": time.time(),
+                "data": data,
+            }
+
+            return data
+
+        except httpx.HTTPError as e:
+            print(f"[AQI] API error: {e}")
+
+            if cached and time.time() - cached["time"] < STALE_CACHE_TTL:
+                print("[AQI] Serving previously cached AQI data")
+                return cached["data"]
+
+            return {
+                "available": False,
+                "message": "Air quality service is temporarily unavailable.",
+            }
