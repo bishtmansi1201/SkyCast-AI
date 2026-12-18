@@ -152,74 +152,138 @@ async def fetch_forecast(lat, lon, units):
     }
 
 
-async def get_forecast(
-    lat: float,
-    lon: float,
-    name: str,
-    units: str = "metric"
-) -> dict:
+
+async def get_forecast(lat: float, lon: float, name: str, units: str = "metric") -> dict:
+    """Fetch weather forecast from WeatherAPI.com."""
+    import os
+    from datetime import datetime
 
     key = (round(lat, 3), round(lon, 3), units)
-    now = time.time()
+    hit = _cache.get(key)
 
-    cached = _forecast_cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return {**hit[1], "location": {"name": name}}
 
-    # Return fresh cached data
-    if cached and now - cached["time"] < CACHE_TTL:
-        return {
-            **cached["data"],
-            "location": {"name": name},
+    api_key = os.getenv("WEATHERAPI_KEY")
+    if not api_key:
+        raise RuntimeError("WEATHERAPI_KEY is missing in environment variables.")
+
+    url = "https://api.weatherapi.com/v1/forecast.json"
+    params = {
+        "key": api_key,
+        "q": f"{lat},{lon}",
+        "days": 3,
+        "aqi": "no",
+        "alerts": "no",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(url, params=params)
+            response.raise_for_status()
+
+        raw = response.json()
+        cur = raw["current"]
+        forecast_days = raw["forecast"]["forecastday"]
+
+        def weather_code(condition):
+            text = condition.get("text", "").lower()
+
+            if "thunder" in text or "storm" in text:
+                return 95
+            if "snow" in text or "sleet" in text or "ice" in text:
+                return 71
+            if any(x in text for x in ("rain", "drizzle", "shower")):
+                return 61
+            if any(x in text for x in ("fog", "mist")):
+                return 45
+            if "overcast" in text:
+                return 3
+            if "cloud" in text:
+                return 2
+            if "clear" in text or "sunny" in text:
+                return 0
+            return 1
+
+        imperial = units == "imperial"
+        temp_unit = "temp_f" if imperial else "temp_c"
+        feels_unit = "feelslike_f" if imperial else "feelslike_c"
+        wind_unit = "wind_mph" if imperial else "wind_kph"
+
+        now_epoch = cur["last_updated_epoch"]
+        all_hours = [
+            hour
+            for day in forecast_days
+            for hour in day["hour"]
+        ]
+
+        future_hours = [
+            hour for hour in all_hours
+            if hour["time_epoch"] >= now_epoch
+        ][:24]
+
+        hourly = [
+            {
+                "time": hour["time"],
+                "temp": hour[temp_unit],
+                "precip": hour.get("chance_of_rain", 0) or 0,
+            }
+            for hour in future_hours
+        ]
+
+        daily = []
+        for day in forecast_days:
+            info = day["day"]
+            condition = info["condition"]
+            daily.append({
+                "date": day["date"],
+                "code": weather_code(condition),
+                "label": condition["text"],
+                "max": info["maxtemp_f" if imperial else "maxtemp_c"],
+                "min": info["mintemp_f" if imperial else "mintemp_c"],
+                "precip": info.get("daily_chance_of_rain", 0) or 0,
+            })
+
+        def sun_time(date, value):
+            parsed = datetime.strptime(value, "%I:%M %p")
+            return f"{date}T{parsed.strftime('%H:%M:%S')}"
+
+        first_day = forecast_days[0]
+        astro = first_day["astro"]
+
+        data = {
+            "units": {
+                "temp": "°F" if imperial else "°C",
+                "wind": "mph" if imperial else "km/h",
+            },
+            "current": {
+                "temp": cur[temp_unit],
+                "feels": cur[feels_unit],
+                "humidity": cur["humidity"],
+                "wind": cur[wind_unit],
+                "wind_dir": cur.get("wind_degree", 0),
+                "code": weather_code(cur["condition"]),
+                "label": cur["condition"]["text"],
+                "is_day": bool(cur["is_day"]),
+                "time": cur["last_updated"],
+            },
+            "hourly": hourly,
+            "daily": daily,
+            "sun": {
+                "sunrise": sun_time(first_day["date"], astro["sunrise"]),
+                "sunset": sun_time(first_day["date"], astro["sunset"]),
+            },
         }
 
-    lock = get_lock(_forecast_locks, key)
+        _cache[key] = (time.time(), data)
+        return {**data, "location": {"name": name}}
 
-    async with lock:
-        # Check again after waiting for another request
-        cached = _forecast_cache.get(key)
-        now = time.time()
+    except httpx.HTTPError:
+        if hit:
+            print("[FORECAST] Using cached weather after API error.")
+            return {**hit[1], "location": {"name": name}}
+        raise
 
-        if cached and now - cached["time"] < CACHE_TTL:
-            return {
-                **cached["data"],
-                "location": {"name": name},
-            }
-
-        try:
-            data = await fetch_forecast(lat, lon, units)
-
-            _forecast_cache[key] = {
-                "time": time.time(),
-                "data": data,
-            }
-
-            return {
-                **data,
-                "location": {"name": name},
-            }
-
-        except httpx.HTTPStatusError as e:
-            print(f"[FORECAST] HTTP error: {e.response.status_code}")
-
-            if cached and time.time() - cached["time"] < STALE_CACHE_TTL:
-                print("[FORECAST] Serving previously cached weather data")
-                return {
-                    **cached["data"],
-                    "location": {"name": name},
-                }
-
-            raise
-
-        except httpx.HTTPError as e:
-            print(f"[FORECAST] Connection error: {e}")
-
-            if cached and time.time() - cached["time"] < STALE_CACHE_TTL:
-                print("[FORECAST] Serving previously cached weather data")
-                return {
-                    **cached["data"],
-                    "location": {"name": name},
-                }
-
-            raise
 
 
 async def reverse_geocode(lat: float, lon: float) -> dict:
